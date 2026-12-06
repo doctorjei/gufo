@@ -14,6 +14,10 @@ namespace {
 
 namespace rocm = gufo::models::qwen4exp::rocm;
 
+// Tolerance of the prompt-pass kernels, relative to the largest output:
+// looser with --int8, whose inputs are rounded to 8 bits.
+float g_prompt_tolerance = 5.0e-3F;
+
 constexpr std::uint32_t kHidden = 256;
 constexpr std::uint32_t kFf = 128;
 constexpr std::uint32_t kExperts = 4;
@@ -183,11 +187,17 @@ void TestBatch(std::uint32_t n_tokens, bool prompt = false) {
                hipMemcpy(got.data(), out, got.size() * sizeof(float),
                          hipMemcpyDeviceToHost) == hipSuccess,
            "launch");
-    float scale = 0.0F;
+    float scale = 0.0F, worst = 0.0F;
     for (float v : want)
       scale = std::max(scale, std::abs(v));
     for (std::size_t i = 0; i < got.size(); ++i)
-      Expect(std::abs(got[i] - want[i]) <= 5.0e-3F * scale,
+      worst = std::max(worst, std::abs(got[i] - want[i]));
+    if (run == 0)
+      std::cout << n_tokens << " tokens: worst error " << worst / scale
+                << " of the largest output\n";
+    const float tolerance = prompt ? g_prompt_tolerance : 5.0e-3F;
+    for (std::size_t i = 0; i < got.size(); ++i)
+      Expect(std::abs(got[i] - want[i]) <= tolerance * scale,
              std::to_string(n_tokens) + " tokens: expert output " +
                  std::to_string(got[i]) + " vs " + std::to_string(want[i]));
   }
@@ -195,7 +205,12 @@ void TestBatch(std::uint32_t n_tokens, bool prompt = false) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const bool int8 = argc > 1 && std::string(argv[1]) == "--int8";
+  // The kernels read the level once per process.
+  setenv("GUFO_PRECISION", int8 ? "int8" : "fp16", 1);
+  if (int8)
+    g_prompt_tolerance = 2.0e-2F;
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
     std::cout << "SKIP: no GPU\n";
