@@ -261,15 +261,22 @@ __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
   }
 }
 
+__device__ __forceinline__ float LoadPartial(const _Float16* p) {
+  return static_cast<float>(*p);
+}
+
 // out = sv_down * Hn(sum of the token's weighted slot outputs) plus the gated
-// shared expert, for one 128-row tile.
+// shared expert, for one 128-row tile. Decode writes the slot outputs in f32,
+// prompt passes in f16.
+template<typename T>
 __device__ __forceinline__ void Combine(const I4rExpertArgs& a, int token,
                                         int tile) {
   const int lane = threadIdx.x & (kWave - 1);
+  const T* part = reinterpret_cast<const T*>(a.down_part);
   float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (std::uint32_t e = 0; e < a.used; ++e) {
     const std::size_t sl = std::size_t(token) * a.used + e;
-    const float* p = a.down_part + sl * a.hidden + tile * 128;
+    const T* p = part + sl * a.hidden + tile * 128;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
       sum[j] = fmaf(a.weights[sl], LoadPartial(p + lane + 32 * j), sum[j]);
@@ -341,7 +348,7 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
     const int mt = members[m] / a.used;
     if (LastArrival(a.down_counters + mt * tiles + tile, per_tile) &&
         tid < kWave)
-      Combine(a, mt, tile);
+      Combine<float>(a, mt, tile);
   }
 }
 
@@ -724,20 +731,42 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
           __builtin_memcpy(&s.b[buf][st][c0], h, 64);
         });
   }
+  // The outputs pass through LDS 16 tokens at a time and leave as coalesced
+  // f16 rows (after snailbrainx's qwen4-35b-strix-halo patch, MIT).
+  constexpr int kPart = 260;
+  float (*xs)[kPart] = reinterpret_cast<float (*)[kPart]>(&s.b[0][0][0]);
+  auto* out = reinterpret_cast<half2_t*>(a.down_part);
+#pragma unroll 1
+  for (int grp = 0; grp < it.n_groups; ++grp) {
+    if (grp > 0)
+      __syncthreads();
 #pragma unroll
-  for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i)
 #pragma unroll
-    for (int j = 0; j < T::kGroups; ++j) {
-      const int t = j * 16 + (lane & 15);
-      if (t >= it.n_tok)
-        continue;
-      float* p = a.down_part +
-                 std::size_t(a.group_slots[it.first + t]) * a.hidden +
-                 tile * kTileRows + (2 * wave + i) * 16 + (lane >> 4);
+      for (int j = 0; j < T::kGroups; ++j) {
+        if (j != grp)
+          continue;
 #pragma unroll
-      for (int k = 0; k < 8; ++k)
-        p[2 * k] = acc[i][j][k];
+        for (int k = 0; k < 8; ++k)
+          xs[lane & 15][(2 * wave + i) * 16 + (lane >> 4) + 2 * k] =
+              acc[i][j][k];
+      }
+    __syncthreads();
+#pragma unroll 1
+    for (int t = wave; t < min(16, it.n_tok - 16 * grp);
+         t += kThreads / kWave) {
+      half2_t* p = out + (std::size_t(a.group_slots[it.first + 16 * grp + t]) *
+                              a.hidden +
+                          tile * kTileRows) /
+                             2;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int c = 2 * (lane + 32 * k);
+        p[lane + 32 * k] = half2_t{static_cast<_Float16>(xs[t][c]),
+                                   static_cast<_Float16>(xs[t][c + 1])};
+      }
     }
+  }
 }
 
 // grid.x = (hidden / 256) * items.
@@ -760,7 +789,7 @@ __global__ __launch_bounds__(256) void CombineKernel(I4rExpertArgs a,
                                                      int total) {
   const int w = blockIdx.x * 8 + threadIdx.x / kWave;
   if (w < total)
-    Combine(a, w / (a.hidden / 128), w % (a.hidden / 128));
+    Combine<_Float16>(a, w / (a.hidden / 128), w % (a.hidden / 128));
 }
 
 #define GUFO_I4R_LAUNCH(kernel, blocks, grid, a, stream, ...)                  \
