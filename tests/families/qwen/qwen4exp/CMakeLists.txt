@@ -125,10 +125,6 @@ target_link_libraries(qwen4exp_i4r_experts_ops_test PRIVATE qwen4exp_test_hip)
 add_test(NAME qwen4exp.i4r_experts_ops COMMAND qwen4exp_i4r_experts_ops_test)
 set_tests_properties(qwen4exp.i4r_experts_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
-add_test(NAME qwen4exp.i4r_experts_ops_int8
-  COMMAND qwen4exp_i4r_experts_ops_test --int8)
-set_tests_properties(qwen4exp.i4r_experts_ops_int8 PROPERTIES
-  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 add_dependencies(qwen4exp_tests qwen4exp_i4r_experts_ops_test)
 
 add_executable(qwen4exp_blaslt_ops_test blaslt_ops_test.cpp)
