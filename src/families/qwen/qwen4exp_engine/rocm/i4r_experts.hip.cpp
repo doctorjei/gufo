@@ -5,6 +5,9 @@
 
 #include <array>
 #include <cstdint>
+#include <type_traits>
+
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 
 // After the published i4r expert decode specification,
 // https://github.com/doctorjei/i4r-expert-decode-halogen.
@@ -261,15 +264,22 @@ __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
   }
 }
 
+__device__ __forceinline__ float LoadPartial(const _Float16* p) {
+  return static_cast<float>(*p);
+}
+
 // out = sv_down * Hn(sum of the token's weighted slot outputs) plus the gated
-// shared expert, for one 128-row tile.
+// shared expert, for one 128-row tile. Decode writes the slot outputs in f32,
+// prompt passes in f16.
+template<typename T>
 __device__ __forceinline__ void Combine(const I4rExpertArgs& a, int token,
                                         int tile) {
   const int lane = threadIdx.x & (kWave - 1);
+  const T* part = reinterpret_cast<const T*>(a.down_part);
   float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (std::uint32_t e = 0; e < a.used; ++e) {
     const std::size_t sl = std::size_t(token) * a.used + e;
-    const float* p = a.down_part + sl * a.hidden + tile * 128;
+    const T* p = part + sl * a.hidden + tile * 128;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
       sum[j] = fmaf(a.weights[sl], LoadPartial(p + lane + 32 * j), sum[j]);
@@ -341,7 +351,7 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
     const int mt = members[m] / a.used;
     if (LastArrival(a.down_counters + mt * tiles + tile, per_tile) &&
         tid < kWave)
-      Combine(a, mt, tile);
+      Combine<float>(a, mt, tile);
   }
 }
 
@@ -456,6 +466,145 @@ __device__ __forceinline__ void PromptStage(const typename Tile<kTok>::Lds& s,
   }
 }
 
+// GUFO_PRECISION=int8 (after snailbrainx's qwen4-35b-strix-halo patch, MIT):
+// prompt passes quantize each 128-value input block to symmetric int8 and
+// multiply it against the unsigned codes on the int8 matrix cores;
+// subtracting 8 * sum(q) per block removes the codes' offset of 8.
+typedef int v4i __attribute__((ext_vector_type(4)));
+typedef int v8i __attribute__((ext_vector_type(8)));
+
+struct alignas(16) I8Block {
+  std::int8_t q[128];
+  float scale;
+  std::int32_t bias;  // 8 * sum(q)
+  std::int32_t pad[2];
+};
+static_assert(sizeof(I8Block) == 144);
+
+// Whole blocks are staged, their 16-byte chunks XOR-swizzled by token.
+template<int kTok>
+struct I8Lds {
+  std::int8_t b[2][kTok][128];
+  float sx[2][kTok];
+  std::int32_t bx[2][kTok];
+};
+
+// One staging thread's share of a token's block.
+template<int kTok>
+struct I8Stage {
+  static constexpr int kChunks = 8 * kTok / kThreads;
+  u32x4 v[kChunks];
+  float sx;
+  std::int32_t bx;
+};
+
+// Quantizes one 128-value block held as v[j] = value lane + 32 j.
+__device__ __forceinline__ void StoreI8Block(I8Block* dst, const float v[4]) {
+  const int lane = threadIdx.x & (kWave - 1);
+  float mx =
+      fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1)
+    mx = fmaxf(mx, __shfl_xor(mx, m, kWave));
+  const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+  int sum = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int q = max(-127, min(127, __float2int_rn(v[j] * inv)));
+    dst->q[lane + 32 * j] = static_cast<std::int8_t>(q);
+    sum += q;
+  }
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1)
+    sum += __shfl_xor(sum, m, kWave);
+  if (lane == 0) {
+    dst->scale = mx * (1.0f / 127.0f);
+    dst->bias = 8 * sum;
+  }
+}
+
+template<int kTok>
+__device__ __forceinline__ void FetchI8(const I8Block* blk, int part,
+                                        I8Stage<kTok>& f) {
+  f = {};
+  if (blk == nullptr)
+    return;
+  const auto* src =
+      reinterpret_cast<const u32x4*>(blk->q) + part * I8Stage<kTok>::kChunks;
+#pragma unroll
+  for (int m = 0; m < I8Stage<kTok>::kChunks; ++m)
+    f.v[m] = src[m];
+  f.sx = blk->scale;
+  f.bx = blk->bias;
+}
+
+template<int kTok>
+__device__ __forceinline__ void PutI8(I8Lds<kTok>& s, int buf, int st, int part,
+                                      const I8Stage<kTok>& f) {
+#pragma unroll
+  for (int m = 0; m < I8Stage<kTok>::kChunks; ++m) {
+    const int c = part * I8Stage<kTok>::kChunks + m;
+    __builtin_memcpy(&s.b[buf][st][(c ^ (st & 7)) * 16], &f.v[m], 16);
+  }
+  if (part == 0) {
+    s.sx[buf][st] = f.sx;
+    s.bx[buf][st] = f.bx;
+  }
+}
+
+// Sixteen codes [0..15] of one row as bytes: the low nibbles of a 16-byte
+// quarter (values 16q..) or the high ones (64 + 16q..).
+__device__ __forceinline__ v4i DecodeU8K16(u32x4 c, bool high) {
+  v4i out;
+#pragma unroll
+  for (int k = 0; k < 4; ++k)
+    out[k] = static_cast<int>((high ? c[k] >> 4 : c[k]) & 0x0F0F0F0Fu);
+  return out;
+}
+
+// One staged 128-value block against the wave's two row tiles, one 16-token
+// group at a time, scaled once per block.
+template<int kTok, bool kFull>
+__device__ __forceinline__ void PromptBlockI8(const I8Lds<kTok>& s, int buf,
+                                              const u32x4 (&c)[2][4],
+                                              const float (&sc)[2],
+                                              v8f (&acc)[2][kTok / 16],
+                                              int n_groups) {
+  const int lane = threadIdx.x & (kWave - 1);
+  // Element k of a lane's accumulator is row 2k + lane / 16 of its tile.
+  float sw[2][8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k)
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+      sw[i][k] = __shfl(sc[i], 2 * k + (lane >> 4), 16);
+#pragma unroll
+  for (int j = 0; j < kTok / 16; ++j) {
+    if (!kFull && j >= n_groups)
+      break;
+    const int tok = j * 16 + (lane & 15);
+    v8i d0{}, d1{};
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+      v4i b;
+      __builtin_memcpy(&b, &s.b[buf][tok][(kk ^ (tok & 7)) * 16], 16);
+      d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+          false, DecodeU8K16(c[0][kk & 3], kk >= 4), true, b, d0, false);
+      d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+          false, DecodeU8K16(c[1][kk & 3], kk >= 4), true, b, d1, false);
+    }
+    const float sx = s.sx[buf][tok];
+    const int bx = s.bx[buf][tok];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      acc[0][j][k] =
+          fmaf(sw[0][k] * sx, static_cast<float>(d0[k] - bx), acc[0][j][k]);
+      acc[1][j][k] =
+          fmaf(sw[1][k] * sx, static_cast<float>(d1[k] - bx), acc[1][j][k]);
+    }
+  }
+}
+
 // Slot grouping: counts, offsets and a scatter. The order within an expert
 // varies with the atomics; no slot's result depends on it.
 __global__ void GroupCountKernel(const std::int32_t* ids, int n_slots,
@@ -489,7 +638,9 @@ __global__ void GroupScatterKernel(const std::int32_t* ids, int n_slots,
     slots[atomicAdd(&cursor[ids[i]], 1)] = i;
 }
 
-// xr = Hn(su * x) per 128-value block, in f16: gate and up's input.
+// xr = Hn(su * x) per 128-value block, in f16 (int8 blocks with kI8): gate
+// and up's input.
+template<bool kI8>
 __global__ void RotateInputKernel(I4rExpertArgs a, int total) {
   const int w = blockIdx.x * 8 + threadIdx.x / kWave;
   if (w >= total)
@@ -503,9 +654,13 @@ __global__ void RotateInputKernel(I4rExpertArgs a, int total) {
     v[j] =
         a.x[base + lane + 32 * j] * At(a.su_experts, b * 128 + lane + 32 * j);
   Fwht128Wave(v);
+  if constexpr (kI8) {
+    StoreI8Block(reinterpret_cast<I8Block*>(a.xr) + w, v);
+  } else {
 #pragma unroll
-  for (int j = 0; j < 4; ++j)
-    a.xr[base + lane + 32 * j] = __float2half(v[j]);
+    for (int j = 0; j < 4; ++j)
+      a.xr[base + lane + 32 * j] = __float2half(v[j]);
+  }
 }
 
 // The item, its first slot index and token count; false past the list.
@@ -574,12 +729,51 @@ __device__ __forceinline__ void PromptWalk(typename Tile<kTok>::Lds& s,
   }
 }
 
-// grid.x = (ff / 128) * items. 128-token items write the down input in f16.
-template<int NB, int kTok>
+// The int8 K walk: the next block's input is fetched while this one
+// multiplies.
+template<int NB, int kTok, bool kFull, typename Fetch, typename Put>
+__device__ __forceinline__ void PromptWalkI8(I8Lds<kTok>& s, const Rows& rows,
+                                             v8f (&acc)[2][kTok / 16],
+                                             int n_groups, Fetch fetch,
+                                             Put put) {
+#pragma unroll
+  for (int i = 0; i < 2; ++i)
+#pragma unroll
+    for (int j = 0; j < kTok / 16; ++j)
+      acc[i][j] = v8f{};
+  I8Stage<kTok> x;
+  fetch(0, x);
+  put(0, x);
+  __syncthreads();
+#pragma unroll 1
+  for (int b = 0; b < NB; ++b) {
+    u32x4 c[2][4];
+    half2_t h[2];
+    rows.Load(b, c, h);
+    const float sc[2] = {static_cast<float>(h[0].x),
+                         static_cast<float>(h[1].x)};
+    const bool more = b + 1 < NB;
+    if (more)
+      fetch(b + 1, x);
+    PromptBlockI8<kTok, kFull>(s, b & 1, c, sc, acc, n_groups);
+    if (more)
+      put((b + 1) & 1, x);
+    __syncthreads();
+  }
+}
+
+// The LDS of a work item.
+template<int kTok, bool kI8>
+using PromptLds =
+    std::conditional_t<kI8, I8Lds<kTok>, typename Tile<kTok>::Lds>;
+
+// grid.x = (ff / 128) * items. 128-token items write the down input in f16,
+// kI8 items in int8 blocks.
+template<int NB, int kTok, bool kI8>
 __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
     I4rExpertArgs a) {
   using T = Tile<kTok>;
-  __shared__ __attribute__((aligned(16))) typename T::Lds s;
+  __shared__ __attribute__((aligned(16))) PromptLds<kTok, kI8> s;
   const int tiles = a.ff / 128, tile = blockIdx.x % tiles;
   Item it;
   if (!it.Read<kTok>(a, blockIdx.x / tiles))
@@ -595,47 +789,64 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
     rows.codes[i] = w.codes;
     rows.scales[i] = w.scales;
   }
-  const int st = tid / T::kPerToken, c0 = (tid % T::kPerToken) * 32;
-  const __half* xr =
-      st < it.n_tok
-          ? a.xr + std::size_t(a.group_slots[it.first + st] / a.used) * NB * 128
-          : nullptr;
+  const int st = tid / T::kPerToken, part = tid % T::kPerToken;
+  const std::size_t token =
+      st < it.n_tok ? a.group_slots[it.first + st] / a.used : ~std::size_t{0};
   v8f acc[2][T::kGroups];
-  PromptWalk<NB, kTok, false, std::array<u32x4, 4>>(
-      s, rows, acc, it.n_groups,
-      [&](int g, std::array<u32x4, 4>& v) {
+  if constexpr (kI8) {
+    const I8Block* xr =
+        token != ~std::size_t{0}
+            ? reinterpret_cast<const I8Block*>(a.xr) + token * NB
+            : nullptr;
+    PromptWalkI8<NB, kTok, false>(
+        s, rows, acc, it.n_groups,
+        [&](int b, I8Stage<kTok>& f) {
+          FetchI8<kTok>(xr != nullptr ? xr + b : nullptr, part, f);
+        },
+        [&](int buf, const I8Stage<kTok>& f) {
+          PutI8<kTok>(s, buf, st, part, f);
+        });
+  } else {
+    const int c0 = part * 32;
+    const __half* xr =
+        token != ~std::size_t{0} ? a.xr + token * NB * 128 : nullptr;
+    PromptWalk<NB, kTok, false, std::array<u32x4, 4>>(
+        s, rows, acc, it.n_groups,
+        [&](int g, std::array<u32x4, 4>& v) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q)
-          v[q] = xr != nullptr ? *reinterpret_cast<const u32x4*>(
-                                     xr + g * T::kStage + c0 + 8 * q)
-                               : u32x4{};
-      },
-      [&](int buf, const std::array<u32x4, 4>& v) {
-        __builtin_memcpy(&s.b[buf][st][c0], v.data(), 64);
-      });
-  // The partials pass through LDS 32 tokens at a time (element k of lane l
-  // is row 2k + l / 16 of its row tile, token l % 16), then one wave per
+          for (int q = 0; q < 4; ++q)
+            v[q] = xr != nullptr ? *reinterpret_cast<const u32x4*>(
+                                       xr + g * T::kStage + c0 + 8 * q)
+                                 : u32x4{};
+        },
+        [&](int buf, const std::array<u32x4, 4>& v) {
+          __builtin_memcpy(&s.b[buf][st][c0], v.data(), 64);
+        });
+  }
+  // The partials pass through LDS kPass tokens at a time (element k of lane
+  // l is row 2k + l / 16 of its row tile, token l % 16), then one wave per
   // token finishes its 128-row tile as the decode finisher does.
   constexpr int kPart = 260;
+  constexpr int kPass = sizeof(s) >= 32 * kPart * sizeof(float) ? 32 : 16;
   float (*xs)[kPart] = reinterpret_cast<float (*)[kPart]>(&s.b[0][0][0]);
 #pragma unroll 1
-  for (int half = 0; half * 32 < it.n_tok; ++half) {
+  for (int half = 0; half * kPass < it.n_tok; ++half) {
     if (half > 0)
       __syncthreads();
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
       for (int j = 0; j < T::kGroups; ++j) {
-        if ((j >> 1) != half)
+        if (j / (kPass / 16) != half)
           continue;
-        const int t = (j & 1) * 16 + (lane & 15);
+        const int t = (j % (kPass / 16)) * 16 + (lane & 15);
 #pragma unroll
         for (int k = 0; k < 8; ++k)
           xs[t][(2 * wave + i) * 16 + (lane >> 4) + 2 * k] = acc[i][j][k];
       }
     __syncthreads();
 #pragma unroll 1
-    for (int t = wave; t < min(32, it.n_tok - 32 * half);
+    for (int t = wave; t < min(kPass, it.n_tok - kPass * half);
          t += kThreads / kWave) {
       float g[4], u[4];
 #pragma unroll
@@ -652,9 +863,13 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
                At(a.su_down, i);
       }
       Fwht128Wave(g);
-      const std::size_t o =
-          std::size_t(a.group_slots[it.first + 32 * half + t]) * a.ff +
-          tile * 128;
+      const std::size_t slot = a.group_slots[it.first + kPass * half + t];
+      const std::size_t o = slot * a.ff + tile * 128;
+      if constexpr (kI8) {
+        StoreI8Block(
+            reinterpret_cast<I8Block*>(a.gate_part) + slot * tiles + tile, g);
+        continue;
+      }
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         if constexpr (kTok == 128)
@@ -668,9 +883,9 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
 }
 
 // Writes each slot's output.
-template<int NB, int kTok, bool kFull>
+template<int NB, int kTok, bool kFull, bool kI8>
 __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
-                                               typename Tile<kTok>::Lds& s,
+                                               PromptLds<kTok, kI8>& s,
                                                const Item& it, int tile) {
   using T = Tile<kTok>;
   const int tid = threadIdx.x, wave = tid / kWave, lane = tid & (kWave - 1);
@@ -682,12 +897,25 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
     rows.codes[i] = w.codes;
     rows.scales[i] = w.scales;
   }
-  const int st = tid / T::kPerToken, c0 = (tid % T::kPerToken) * 32;
+  const int st = tid / T::kPerToken, part = tid % T::kPerToken, c0 = part * 32;
   const std::size_t din =
       st < it.n_tok ? std::size_t(a.group_slots[it.first + st]) * NB * 128 + c0
                     : ~std::size_t{0};
   v8f acc[2][T::kGroups];
-  if constexpr (kTok == 128) {
+  if constexpr (kI8) {
+    const I8Block* in = st < it.n_tok
+                            ? reinterpret_cast<const I8Block*>(a.gate_part) +
+                                  std::size_t(a.group_slots[it.first + st]) * NB
+                            : nullptr;
+    PromptWalkI8<NB, kTok, kFull>(
+        s, rows, acc, it.n_groups,
+        [&](int b, I8Stage<kTok>& f) {
+          FetchI8<kTok>(in != nullptr ? in + b : nullptr, part, f);
+        },
+        [&](int buf, const I8Stage<kTok>& f) {
+          PutI8<kTok>(s, buf, st, part, f);
+        });
+  } else if constexpr (kTok == 128) {
     const auto* rows16 = reinterpret_cast<const _Float16*>(a.gate_part);
     PromptWalk<NB, kTok, kFull, std::array<u32x4, 4>>(
         s, rows, acc, it.n_groups,
@@ -724,26 +952,48 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
           __builtin_memcpy(&s.b[buf][st][c0], h, 64);
         });
   }
+  // The outputs pass through LDS 16 tokens at a time and leave as coalesced
+  // f16 rows (after snailbrainx's qwen4-35b-strix-halo patch, MIT).
+  constexpr int kPart = 260;
+  float (*xs)[kPart] = reinterpret_cast<float (*)[kPart]>(&s.b[0][0][0]);
+  auto* out = reinterpret_cast<half2_t*>(a.down_part);
+#pragma unroll 1
+  for (int grp = 0; grp < it.n_groups; ++grp) {
+    if (grp > 0)
+      __syncthreads();
 #pragma unroll
-  for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i)
 #pragma unroll
-    for (int j = 0; j < T::kGroups; ++j) {
-      const int t = j * 16 + (lane & 15);
-      if (t >= it.n_tok)
-        continue;
-      float* p = a.down_part +
-                 std::size_t(a.group_slots[it.first + t]) * a.hidden +
-                 tile * kTileRows + (2 * wave + i) * 16 + (lane >> 4);
+      for (int j = 0; j < T::kGroups; ++j) {
+        if (j != grp)
+          continue;
 #pragma unroll
-      for (int k = 0; k < 8; ++k)
-        p[2 * k] = acc[i][j][k];
+        for (int k = 0; k < 8; ++k)
+          xs[lane & 15][(2 * wave + i) * 16 + (lane >> 4) + 2 * k] =
+              acc[i][j][k];
+      }
+    __syncthreads();
+#pragma unroll 1
+    for (int t = wave; t < min(16, it.n_tok - 16 * grp);
+         t += kThreads / kWave) {
+      half2_t* p = out + (std::size_t(a.group_slots[it.first + 16 * grp + t]) *
+                              a.hidden +
+                          tile * kTileRows) /
+                             2;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int c = 2 * (lane + 32 * k);
+        p[lane + 32 * k] = half2_t{static_cast<_Float16>(xs[t][c]),
+                                   static_cast<_Float16>(xs[t][c + 1])};
+      }
     }
+  }
 }
 
 // grid.x = (hidden / 256) * items.
-template<int NB, int kTok>
+template<int NB, int kTok, bool kI8>
 __global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
-  __shared__ __attribute__((aligned(16))) typename Tile<kTok>::Lds s;
+  __shared__ __attribute__((aligned(16))) PromptLds<kTok, kI8> s;
   const int tiles = a.hidden / kTileRows, tile = blockIdx.x % tiles;
   Item it;
   if (!it.Read<kTok>(a, blockIdx.x / tiles))
@@ -751,8 +1001,8 @@ __global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
   // Full 128-token items skip the per-group checks.
   if constexpr (kTok == 128)
     if (it.n_tok == kTok)
-      return DownPromptBody<NB, kTok, true>(a, s, it, tile);
-  DownPromptBody<NB, kTok, false>(a, s, it, tile);
+      return DownPromptBody<NB, kTok, true, kI8>(a, s, it, tile);
+  DownPromptBody<NB, kTok, false, kI8>(a, s, it, tile);
 }
 
 // One wave per (token, 128-row tile), as the decode combine.
@@ -760,7 +1010,7 @@ __global__ __launch_bounds__(256) void CombineKernel(I4rExpertArgs a,
                                                      int total) {
   const int w = blockIdx.x * 8 + threadIdx.x / kWave;
   if (w < total)
-    Combine(a, w / (a.hidden / 128), w % (a.hidden / 128));
+    Combine<_Float16>(a, w / (a.hidden / 128), w % (a.hidden / 128));
 }
 
 #define GUFO_I4R_LAUNCH(kernel, blocks, grid, a, stream, ...)                  \
@@ -834,13 +1084,23 @@ bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream) {
                                           a.group_n_items);
     GroupScatterKernel<<<(slots + 255) / 256, 256, 0, stream>>>(
         a.ids, slots, a.group_cursor, a.group_slots);
-    RotateInputKernel<<<(blocks + 7) / 8, 256, 0, stream>>>(a, blocks);
-    if (tile == 128) {
-      GUFO_I4R_LAUNCH(GateUpPromptKernel, a.hidden / 128, (a.ff / 128) * items,
-                      a, stream, 128);
+    const int grid = (a.ff / 128) * items;
+    if (PrecisionLevel() == Precision::kInt8) {
+      RotateInputKernel<true><<<(blocks + 7) / 8, 256, 0, stream>>>(a, blocks);
+      if (tile == 128) {
+        GUFO_I4R_LAUNCH(GateUpPromptKernel, a.hidden / 128, grid, a, stream,
+                        128, true);
+      }
+      GUFO_I4R_LAUNCH(GateUpPromptKernel, a.hidden / 128, grid, a, stream, 64,
+                      true);
     }
-    GUFO_I4R_LAUNCH(GateUpPromptKernel, a.hidden / 128, (a.ff / 128) * items, a,
-                    stream, 64);
+    RotateInputKernel<false><<<(blocks + 7) / 8, 256, 0, stream>>>(a, blocks);
+    if (tile == 128) {
+      GUFO_I4R_LAUNCH(GateUpPromptKernel, a.hidden / 128, grid, a, stream, 128,
+                      false);
+    }
+    GUFO_I4R_LAUNCH(GateUpPromptKernel, a.hidden / 128, grid, a, stream, 64,
+                    false);
   }
   GUFO_I4R_LAUNCH(GateUpKernel, a.hidden / 128,
                   a.n_tokens * a.used * (a.ff / 32), a, stream);
@@ -850,13 +1110,21 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
   if (const int tile = PromptTile(a); tile != 0) {
     const std::uint32_t items =
         I4rPromptItems(a.n_tokens * a.used, a.n_experts);
+    const int grid = (a.hidden / kTileRows) * items;
     const auto down = [&]() -> bool {
-      if (tile == 128) {
-        GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                        (a.hidden / kTileRows) * items, a, stream, 128);
+      if (PrecisionLevel() == Precision::kInt8) {
+        if (tile == 128) {
+          GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128, grid, a, stream, 128,
+                          true);
+        }
+        GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128, grid, a, stream, 64,
+                        true);
       }
-      GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                      (a.hidden / kTileRows) * items, a, stream, 64);
+      if (tile == 128) {
+        GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128, grid, a, stream, 128,
+                        false);
+      }
+      GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128, grid, a, stream, 64, false);
     };
     if (!down())
       return false;
